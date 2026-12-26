@@ -3,6 +3,7 @@
 // When you commit, this app finishes the slide in the time you choose.
 // macOS 26 only. Uses undocumented event fields, so an OS update can break it.
 import AppKit
+import os
 
 // MARK: settings (menu bar sliders, or `defaults write io.github.looseendslab.halfswipe <key> <value>`)
 let prefs = UserDefaults.standard
@@ -18,6 +19,12 @@ var snapAt: Double { num("snapAt", 1.0, 0.2...1) }          // 1.0 = wait for fi
 var commitAt: Double { num("commitAt", 0.5, 0.05...1) }     // share of screen that counts as committed
 var flickAt: Double { num("flickAt", 1.0, 0.1...100) }      // release speed that counts as a flick
 var instant: Bool { prefs.bool(forKey: "instant") } // no tracking, switch at first movement
+
+// Puts swipes back to stock macOS: at stockMs nothing is intercepted.
+func resetToStock(_ d: UserDefaults) {
+    for key in ["snapAt", "instant", "commitAt", "flickAt"] { d.removeObject(forKey: key) }
+    d.set(stockMs, forKey: "finishMs")
+}
 
 // MARK: event layout (undocumented macOS values)
 func field(_ n: UInt32) -> CGEventField { unsafeBitCast(n, to: CGEventField.self) }
@@ -238,7 +245,7 @@ let callback: CGEventTapCallBack = { _, type, event, _ in
           event.getIntegerValueField(fMotion) == horizontal else { return pass } // Mission Control untouched
     let phase = event.getIntegerValueField(fPhase)
     let p = event.getDoubleValueField(fProgress), v = event.getDoubleValueField(fVelX)
-    if verbose { NSLog("phase=%lld progress=%f velocity=%f", phase, p, v) }
+    if verbose { os_log("phase=%{public}lld progress=%{public}f velocity=%{public}f", phase, p, v) }
     return engine.handle(phase: phase, progress: p, velocity: v, event: event) ? pass : nil
 }
 
@@ -261,6 +268,12 @@ if CommandLine.arguments.contains("--selftest") {
     check(first.canMove(1) && !first.canMove(-1), "stops at the first and last space")
     check(clamped(1e20, 0...410, or: 80) == 410 && clamped(.nan, 0...410, or: 80) == 80
           && clamped(-1, 0.2...1, or: 1) == 0.2, "bad settings are clamped")
+    let suite = "halfswipe.selftest", d = UserDefaults(suiteName: "halfswipe.selftest")!
+    d.set(0, forKey: "finishMs"); d.set(true, forKey: "instant"); d.set(0.5, forKey: "snapAt")
+    resetToStock(d)
+    check(d.double(forKey: "finishMs") >= stockMs && !d.bool(forKey: "instant")
+          && d.object(forKey: "snapAt") == nil, "reset returns to macOS default")
+    d.removePersistentDomain(forName: suite)
     exit(failed == 0 ? 0 : 1)
 }
 
@@ -294,6 +307,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         instantItem = NSMenuItem(title: "Instant (no finger tracking)", action: #selector(toggleInstant(_:)), keyEquivalent: "")
         instantItem.target = self
         menu.addItem(instantItem)
+        let resetItem = NSMenuItem(title: "Reset to macOS Default", action: #selector(resetAll(_:)), keyEquivalent: "")
+        resetItem.target = self
+        menu.addItem(resetItem)
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit Halfswipe", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         menu.delegate = self
@@ -316,6 +332,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         speedSlider.doubleValue = finishMs; snapSlider.doubleValue = snapAt
         instantItem.state = instant ? .on : .off
         refresh()
+    }
+    @objc func resetAll(_ m: NSMenuItem) {
+        engine.reset()
+        resetToStock(prefs)
+        menuWillOpen(m.menu!)
     }
     func applicationWillTerminate(_ n: Notification) { engine.reset() }
     @objc func speed(_ s: NSSlider) { prefs.set((s.doubleValue / 10).rounded() * 10, forKey: "finishMs"); refresh() }

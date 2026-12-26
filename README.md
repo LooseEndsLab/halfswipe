@@ -30,6 +30,8 @@ The menu bar has `finishMs`, `snapAt` and `instant`. All five work from Terminal
 
     defaults write io.github.looseendslab.halfswipe finishMs -float 60
 
+**Reset to macOS Default** in the menu puts swipes back to stock, live, without quitting.
+
 ## Uninstall
 
 Quit it, delete the app, then:
