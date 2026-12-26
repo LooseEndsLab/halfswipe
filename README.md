@@ -4,31 +4,43 @@ macOS has no setting for how long a swipe between Spaces takes to finish. Halfsw
 
 Your fingers still drive the slide, so a half swipe still peeks. Once you commit, Halfswipe finishes it in the time you pick.
 
-Early build for macOS 26. It passes its self-test but has not been tuned against real swipes yet.
+Experimental, macOS 26 only. It has not been tested on real swipes yet.
 
-## Build
+## Build and run
 
     ./build.sh
     build/Halfswipe.app/Contents/MacOS/Halfswipe --selftest
+    open build/Halfswipe.app
 
-To run it, open `build/Halfswipe.app` and allow it under System Settings > Privacy & Security > Accessibility. Then open it again.
+Allow Halfswipe under System Settings > Privacy & Security > Accessibility, then open it again. Open the app itself: running the binary from Terminal can hand the permission to Terminal. The self-test is safe there and checks the logic only.
+
+After a rebuild, remove Halfswipe from that list and add it again.
 
 ## Settings
 
-Sliders live in the menu bar. The same values work from Terminal:
-
-    defaults write io.github.looseendslab.halfswipe finishMs -float 60
-
 | Key | Default | What it does |
 | --- | --- | --- |
-| `finishMs` | 80 | Milliseconds to finish a committed swipe. 0 is immediate, 410 is stock macOS |
-| `snapAt` | 1.0 | Below 1, snaps at that point without waiting for you to lift |
-| `instant` | false | Switches the moment you move. No peeking |
+| `finishMs` | 80 | Milliseconds to finish a committed swipe. 0 ends it at once, 410 leaves macOS alone |
+| `snapAt` | 1.0 | Below 1, snaps at that point without waiting for you to lift. Off at 410 |
+| `instant` | false | Switches as soon as you move. No peeking, and no bounce at the first or last Space |
 | `commitAt` | 0.5 | How far across counts as committed |
 | `flickAt` | 1.0 | How fast a release counts as a flick |
 
+The menu bar has `finishMs`, `snapAt` and `instant`. All five work from Terminal:
+
+    defaults write io.github.looseendslab.halfswipe finishMs -float 60
+
+## Uninstall
+
+Quit it, delete the app, then:
+
+    tccutil reset Accessibility io.github.looseendslab.halfswipe
+    defaults delete io.github.looseendslab.halfswipe
+
 ## Caveats
 
-It reads and posts undocumented macOS gesture events, known from earlier public reverse engineering. A macOS update can break it.
+It reads, drops and posts undocumented trackpad gesture events, and uses private SkyLight calls to see which Space you are on. The event fields come from earlier public reverse engineering. A macOS update can break it. If a swipe ever fails to switch, it stops stepping in until you reopen it.
 
-It watches trackpad gestures, not the keyboard, and makes no network calls.
+It does not watch the keyboard and makes no network calls.
+
+To log swipe events: `open build/Halfswipe.app --args --log`, then `log stream --predicate 'process == "Halfswipe"'`.

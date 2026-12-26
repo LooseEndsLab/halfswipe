@@ -7,19 +7,22 @@ import AppKit
 // MARK: settings (menu bar sliders, or `defaults write io.github.looseendslab.halfswipe <key> <value>`)
 let prefs = UserDefaults.standard
 let stockMs = 410.0                       // finishMs at or above this: leave macOS alone
-func num(_ key: String, _ fallback: Double) -> Double {
-    prefs.object(forKey: key) == nil ? fallback : prefs.double(forKey: key)
+func clamped(_ v: Double, _ range: ClosedRange<Double>, or fallback: Double) -> Double {
+    v.isFinite ? min(max(v, range.lowerBound), range.upperBound) : fallback
 }
-var finishMs: Double { num("finishMs", 80) }   // time to finish the slide after commit
-var snapAt: Double { num("snapAt", 1.0) }      // 1.0 = wait for finger lift
-var commitAt: Double { num("commitAt", 0.5) }  // share of screen that counts as committed
-var flickAt: Double { num("flickAt", 1.0) }    // release speed that counts as a flick
+func num(_ key: String, _ fallback: Double, _ range: ClosedRange<Double>) -> Double {
+    prefs.object(forKey: key) == nil ? fallback : clamped(prefs.double(forKey: key), range, or: fallback)
+}
+var finishMs: Double { num("finishMs", 80, 0...stockMs) }   // time to finish the slide after commit
+var snapAt: Double { num("snapAt", 1.0, 0.2...1) }          // 1.0 = wait for finger lift
+var commitAt: Double { num("commitAt", 0.5, 0.05...1) }     // share of screen that counts as committed
+var flickAt: Double { num("flickAt", 1.0, 0.1...100) }      // release speed that counts as a flick
 var instant: Bool { prefs.bool(forKey: "instant") } // no tracking, switch at first movement
 
 // MARK: event layout (undocumented macOS values)
 func field(_ n: UInt32) -> CGEventField { unsafeBitCast(n, to: CGEventField.self) }
 let fType = field(55), fHID = field(110), fMotion = field(123)
-let fProgress = field(124), fVelX = field(129), fPhase = field(132)
+let fProgress = field(124), fVelX = field(129), fVelY = field(130), fPhase = field(132)
 let gesture: Int64 = 29, dockControl: Int64 = 30, dockSwipe: Int64 = 23, horizontal: Int64 = 1
 let began: Int64 = 1, changed: Int64 = 2, ended: Int64 = 4, cancelled: Int64 = 8
 let ourTag: Int64 = 0x53575350            // marks events we post
@@ -42,18 +45,30 @@ func symbol<T>(_ name: String, _ type: T.Type) -> T? {
     guard let s = dlsym(UnsafeMutableRawPointer(bitPattern: -2), name) else { return nil }
     return unsafeBitCast(s, to: type)
 }
-func hasNeighbor(_ direction: Double) -> Bool {
-    guard let conn = symbol("CGSMainConnectionID", MainConn.self),
-          let copy = symbol("CGSCopyManagedDisplaySpaces", CopySpaces.self),
-          let displays = copy(conn())?.takeRetainedValue() as? [[String: Any]] else { return false }
-    var id = CGMainDisplayID(), count: UInt32 = 0
-    if let here = CGEvent(source: nil)?.location { CGGetDisplaysWithPoint(here, 1, &id, &count) }
+let mainConnection = symbol("CGSMainConnectionID", MainConn.self)
+let copySpaces = symbol("CGSCopyManagedDisplaySpaces", CopySpaces.self)
+
+struct Position {
+    var point: CGPoint      // where the swipe started, to find the same display again
+    var index: Int
+    var count: Int
+    // Never push past the first or last space.
+    func canMove(_ direction: Double) -> Bool { direction > 0 ? index < count - 1 : index > 0 }
+}
+
+// nil means "not sure", and then macOS is left alone.
+func position(at point: CGPoint) -> Position? {
+    guard let conn = mainConnection, let copy = copySpaces,
+          let displays = copy(conn())?.takeRetainedValue() as? [[String: Any]] else { return nil }
+    var id = CGMainDisplayID(), found: UInt32 = 0
+    CGGetDisplaysWithPoint(point, 1, &id, &found)
     let uuid = CGDisplayCreateUUIDFromDisplayID(id).map { CFUUIDCreateString(nil, $0.takeRetainedValue()) as String }
-    let display = displays.first { $0["Display Identifier"] as? String == uuid } ?? displays.first
-    guard let spaces = display?["Spaces"] as? [[String: Any]],
-          let current = (display?["Current Space"] as? [String: Any])?["ManagedSpaceID"] as? Int,
-          let i = spaces.firstIndex(where: { $0["ManagedSpaceID"] as? Int == current }) else { return false }
-    return direction > 0 ? i < spaces.count - 1 : i > 0
+    let match = displays.first { $0["Display Identifier"] as? String == uuid }
+    guard let display = match ?? (displays.count == 1 ? displays.first : nil),
+          let spaces = display["Spaces"] as? [[String: Any]],
+          let current = (display["Current Space"] as? [String: Any])?["ManagedSpaceID"] as? Int,
+          let i = spaces.firstIndex(where: { $0["ManagedSpaceID"] as? Int == current }) else { return nil }
+    return Position(point: point, index: i, count: spaces.count)
 }
 
 // MARK: posting
@@ -65,6 +80,7 @@ func post(_ phase: Int64, _ progress: Double, velocity: Double = 0) {
     e.setIntegerValueField(fPhase, value: phase)
     e.setDoubleValueField(fProgress, value: progress)
     e.setDoubleValueField(fVelX, value: velocity)
+    e.setDoubleValueField(fVelY, value: velocity)
     e.setIntegerValueField(.eventSourceUserData, value: ourTag)
     e.post(tap: .cgSessionEventTap)
 }
@@ -76,16 +92,60 @@ final class Engine {
     var last = 0.0
     var glide: Timer?
     var finishGlide: (() -> Void)?
+    var activity: NSObjectProtocol?
+    var here: Position?                 // looked up once per swipe
+    var expected: (Position, Date)?     // macOS can report the old space for a moment
+    var seen = Date()                   // last dock swipe event
+    var swipes = 0
+    var broken = false                  // set if a finished swipe did not switch
+
+    // Companion gesture events are only dropped while a swipe is live.
+    var swallowing: Bool {
+        if state != .swallowing && state != .instantArmed { return false }
+        if Date().timeIntervalSince(seen) < 1 { return true }
+        state = .idle
+        return false
+    }
+
+    func reset() { finishGlide?(); state = .idle }
+
+    // Remember where a switch should land, and stop touching swipes if it never does.
+    func expect(_ direction: Double) {
+        guard var target = here else { return }
+        let from = target.index
+        target.index += direction > 0 ? 1 : -1
+        expected = (target, Date())
+        let swipe = swipes
+        DispatchQueue.main.asyncAfter(deadline: .now() + finishMs / 1000 + 1) { [weak self] in
+            guard let self = self, self.swipes == swipe,
+                  let now = position(at: target.point), now.index == from, now.count == target.count else { return }
+            self.broken = true
+            NSLog("Halfswipe: a swipe did not switch spaces, leaving macOS in charge until reopened")
+        }
+    }
+
+    func lookUp(at point: CGPoint) -> Position? {
+        guard let fresh = position(at: point) else { return nil }
+        if let (target, when) = expected, Date().timeIntervalSince(when) < 0.5, target.count == fresh.count,
+           abs(target.point.x - point.x) < 50, abs(target.point.y - point.y) < 50 { return target }
+        return fresh
+    }
+
+    func canMove(_ direction: Double) -> Bool { here?.canMove(direction) ?? false }
 
     // Carry the slide from p0 to the next space, then end the gesture.
     func finish(from p0: Double) {
         let sign: Double = p0 > 0 ? 1 : -1
         let duration = finishMs / 1000
+        expect(sign)
         if duration <= 0 { post(ended, p0, velocity: sign * instantVelocity); return }
         let start = CACurrentMediaTime()
+        activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical],
+                                                         reason: "finishing a swipe")
         finishGlide = { [weak self] in
             self?.glide?.invalidate(); self?.glide = nil; self?.finishGlide = nil
             post(ended, sign, velocity: sign * glideVelocity)
+            if let a = self?.activity { ProcessInfo.processInfo.endActivity(a); self?.activity = nil }
         }
         let timer = Timer(timeInterval: 1.0 / 120, repeats: true) { [weak self] _ in
             let t = (CACurrentMediaTime() - start) / duration
@@ -97,20 +157,32 @@ final class Engine {
     }
 
     // Returns true to let the real event through, false to swallow it.
-    func handle(phase: Int64, progress: Double, velocity: Double) -> Bool {
+    func handle(phase: Int64, progress: Double, velocity: Double, event: CGEvent) -> Bool {
+        seen = Date()
         if phase == began {
+            let interrupted = glide != nil
             finishGlide?()                          // a new swipe ends any running glide
             last = 0
-            state = instant ? .instantArmed : .tracking
-            return !instant
+            swipes += 1
+            here = broken ? nil : lookUp(at: event.location)
+            if instant && here != nil { state = .instantArmed; return false }
+            state = .tracking
+            // Re-post so this "began" arrives after the "ended" we just posted.
+            if interrupted, let copy = event.copy() {
+                copy.setIntegerValueField(.eventSourceUserData, value: ourTag)
+                copy.post(tap: .cgSessionEventTap)
+                return false
+            }
+            return true
         }
         switch state {
         case .idle:
             return true
         case .instantArmed:
             let p = progress != 0 ? progress : velocity
-            if p != 0 && hasNeighbor(p) {
+            if p != 0 && canMove(p) {
                 let e = p > 0 ? 0.0001 : -0.0001
+                expect(p)
                 post(began, e); post(changed, e)
                 post(ended, e, velocity: p > 0 ? instantVelocity : -instantVelocity)
                 state = .swallowing
@@ -122,8 +194,9 @@ final class Engine {
             return false
         case .tracking:
             if progress != 0 { last = progress }
-            let fast = finishMs < stockMs
-            if phase == changed && fast && snapAt < 1 && abs(progress) >= snapAt && hasNeighbor(progress) {
+            let fast = finishMs < stockMs && !broken
+            if phase == changed && fast && snapAt < 1 && progress != 0 && abs(progress) >= snapAt
+                && canMove(progress) {
                 state = .swallowing
                 finish(from: progress)
                 return false
@@ -131,7 +204,7 @@ final class Engine {
             if phase == ended {
                 state = .idle
                 if fast && isCommit(progress: last, velocity: velocity, commitAt: commitAt, flickAt: flickAt)
-                    && hasNeighbor(last) {
+                    && canMove(last) {
                     finish(from: last)
                     return false
                 }
@@ -145,25 +218,28 @@ final class Engine {
 let engine = Engine()
 let verbose = CommandLine.arguments.contains("--log")
 var tap: CFMachPort?
+var timeouts = 0
 
 let callback: CGEventTapCallBack = { _, type, event, _ in
     let pass = Unmanaged.passUnretained(event)
     if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-        engine.finishGlide?(); engine.state = .idle
-        if let t = tap { CGEvent.tapEnable(tap: t, enable: true) }
+        engine.reset()
+        timeouts += 1
+        // Off for good if something else disabled it, or it keeps timing out.
+        if type == .tapDisabledByTimeout && timeouts <= 5, let t = tap { CGEvent.tapEnable(tap: t, enable: true) }
         return pass
     }
     if event.getIntegerValueField(.eventSourceUserData) == ourTag { return pass }
     let kind = event.getIntegerValueField(fType)
     if kind == gesture {
-        return engine.state == .swallowing || engine.state == .instantArmed ? nil : pass
+        return engine.swallowing ? nil : pass
     }
     guard kind == dockControl, event.getIntegerValueField(fHID) == dockSwipe,
           event.getIntegerValueField(fMotion) == horizontal else { return pass } // Mission Control untouched
     let phase = event.getIntegerValueField(fPhase)
     let p = event.getDoubleValueField(fProgress), v = event.getDoubleValueField(fVelX)
-    if verbose { FileHandle.standardError.write("phase=\(phase) progress=\(p) velocity=\(v)\n".data(using: .utf8)!) }
-    return engine.handle(phase: phase, progress: p, velocity: v) ? pass : nil
+    if verbose { NSLog("phase=%lld progress=%f velocity=%f", phase, p, v) }
+    return engine.handle(phase: phase, progress: p, velocity: v, event: event) ? pass : nil
 }
 
 // MARK: self test (no permissions needed, posts nothing)
@@ -180,15 +256,20 @@ if CommandLine.arguments.contains("--selftest") {
     e.setDoubleValueField(fProgress, value: -0.25)
     check(e.getIntegerValueField(fType) == dockControl && e.getIntegerValueField(fPhase) == changed
           && abs(e.getDoubleValueField(fProgress) + 0.25) < 0.001, "event fields read back")
-    check(symbol("CGSMainConnectionID", MainConn.self) != nil
-          && symbol("CGSCopyManagedDisplaySpaces", CopySpaces.self) != nil, "space lookup available")
+    check(mainConnection != nil && copySpaces != nil, "space lookup available")
+    let first = Position(point: .zero, index: 0, count: 2)
+    check(first.canMove(1) && !first.canMove(-1), "stops at the first and last space")
+    check(clamped(1e20, 0...410, or: 80) == 410 && clamped(.nan, 0...410, or: 80) == 80
+          && clamped(-1, 0.2...1, or: 1) == 0.2, "bad settings are clamped")
     exit(failed == 0 ? 0 : 1)
 }
 
 // MARK: menu bar app
-final class App: NSObject, NSApplicationDelegate {
+final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var item: NSStatusItem!
     let speedLabel = NSTextField(labelWithString: ""), snapLabel = NSTextField(labelWithString: "")
+    var speedSlider: NSSlider!, snapSlider: NSSlider!, instantItem: NSMenuItem!
+    var signals: [DispatchSourceSignal] = []
 
     func row(_ label: NSTextField, _ slider: NSSlider) -> NSMenuItem {
         let view = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 48))
@@ -206,19 +287,37 @@ final class App: NSObject, NSApplicationDelegate {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.title = "⇆"
         let menu = NSMenu()
-        menu.addItem(row(speedLabel, NSSlider(value: finishMs, minValue: 0, maxValue: stockMs,
-                                              target: self, action: #selector(speed(_:)))))
-        menu.addItem(row(snapLabel, NSSlider(value: snapAt, minValue: 0.2, maxValue: 1,
-                                             target: self, action: #selector(snap(_:)))))
-        let toggle = NSMenuItem(title: "Instant (no finger tracking)", action: #selector(toggleInstant(_:)), keyEquivalent: "")
-        toggle.target = self; toggle.state = instant ? .on : .off
-        menu.addItem(toggle)
+        speedSlider = NSSlider(value: finishMs, minValue: 0, maxValue: stockMs, target: self, action: #selector(speed(_:)))
+        snapSlider = NSSlider(value: snapAt, minValue: 0.2, maxValue: 1, target: self, action: #selector(snap(_:)))
+        menu.addItem(row(speedLabel, speedSlider))
+        menu.addItem(row(snapLabel, snapSlider))
+        instantItem = NSMenuItem(title: "Instant (no finger tracking)", action: #selector(toggleInstant(_:)), keyEquivalent: "")
+        instantItem.target = self
+        menu.addItem(instantItem)
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit Halfswipe", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        menu.delegate = self
         item.menu = menu
         refresh()
+        // Finish any running glide before being killed.
+        for sig in [SIGINT, SIGTERM] {
+            signal(sig, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            source.setEventHandler { engine.reset(); exit(0) }
+            source.resume()
+            signals.append(source)
+        }
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.screensDidSleepNotification] {
+            center.addObserver(forName: name, object: nil, queue: .main) { _ in engine.reset() }
+        }
     }
-    func applicationWillTerminate(_ n: Notification) { engine.finishGlide?() }
+    func menuWillOpen(_ menu: NSMenu) {   // pick up `defaults write` changes
+        speedSlider.doubleValue = finishMs; snapSlider.doubleValue = snapAt
+        instantItem.state = instant ? .on : .off
+        refresh()
+    }
+    func applicationWillTerminate(_ n: Notification) { engine.reset() }
     @objc func speed(_ s: NSSlider) { prefs.set((s.doubleValue / 10).rounded() * 10, forKey: "finishMs"); refresh() }
     @objc func snap(_ s: NSSlider) { prefs.set((s.doubleValue * 20).rounded() / 20, forKey: "snapAt"); refresh() }
     @objc func toggleInstant(_ m: NSMenuItem) { prefs.set(!instant, forKey: "instant"); m.state = instant ? .on : .off }
@@ -226,6 +325,11 @@ final class App: NSObject, NSApplicationDelegate {
 
 guard ProcessInfo.processInfo.operatingSystemVersion.majorVersion == 26 else {
     print("Halfswipe only supports macOS 26."); exit(1)
+}
+// Two copies would fight over the same events.
+if NSRunningApplication.runningApplications(withBundleIdentifier: "io.github.looseendslab.halfswipe")
+    .contains(where: { $0.processIdentifier != getpid() }) {
+    print("Halfswipe is already running."); exit(1)
 }
 let prompt = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
 if !AXIsProcessTrustedWithOptions([prompt: true] as CFDictionary) {
