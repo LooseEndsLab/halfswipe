@@ -4,7 +4,7 @@
 // macOS 26 only. Uses undocumented event fields, so an OS update can break it.
 import AppKit
 
-// MARK: settings (menu bar sliders, or `defaults write io.github.jdka1.halfswipe <key> <value>`)
+// MARK: settings (menu bar sliders, or `defaults write io.github.looseendslab.halfswipe <key> <value>`)
 let prefs = UserDefaults.standard
 let stockMs = 410.0                       // finishMs at or above this: leave macOS alone
 func num(_ key: String, _ fallback: Double) -> Double {

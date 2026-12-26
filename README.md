@@ -1,28 +1,34 @@
-# Halfswipe
+![Halfswipe](assets/banner.png)
 
-Faster three-finger swiping between macOS Spaces and full-screen apps, without losing finger tracking.
+macOS has no setting for how long a swipe between Spaces takes to finish. Halfswipe adds one.
 
-While your fingers are moving, macOS draws the swipe as usual, so you can still half-swipe to peek. Once you commit (past halfway, or a flick), Halfswipe finishes the slide in the time you choose.
+Your fingers still drive the slide, so a half swipe still peeks. Once you commit, Halfswipe finishes it in the time you pick.
 
-Status: early. It builds and passes its self-test; feel and direction still need testing with real swipes. macOS 26 only.
+Early build for macOS 26. It passes its self-test but has not been tuned against real swipes yet.
 
 ## Build
 
     ./build.sh
     build/Halfswipe.app/Contents/MacOS/Halfswipe --selftest
 
-Building installs nothing. Running the app needs Accessibility permission (System Settings > Privacy & Security > Accessibility). It listens to trackpad gesture events only, not the keyboard, and makes no network calls.
+To run it, open `build/Halfswipe.app` and allow it under System Settings > Privacy & Security > Accessibility. Then open it again.
 
 ## Settings
 
-Use the menu bar sliders, or `defaults write io.github.jdka1.halfswipe <key> <value>`.
+Sliders live in the menu bar. The same values work from Terminal:
 
-| Key | Default | Meaning |
+    defaults write io.github.looseendslab.halfswipe finishMs -float 60
+
+| Key | Default | What it does |
 | --- | --- | --- |
-| `finishMs` | 80 | Time to finish the slide after you commit. 0 is immediate, 410 is stock macOS |
-| `snapAt` | 1.0 | Below 1.0, snaps once you pass that share of the screen, before you lift |
-| `instant` | false | Switches as soon as you start moving, with no tracking |
-| `commitAt` | 0.5 | Share of the screen that counts as committed |
-| `flickAt` | 1.0 | Release speed that counts as a flick |
+| `finishMs` | 80 | Milliseconds to finish a committed swipe. 0 is immediate, 410 is stock macOS |
+| `snapAt` | 1.0 | Below 1, snaps at that point without waiting for you to lift |
+| `instant` | false | Switches the moment you move. No peeking |
+| `commitAt` | 0.5 | How far across counts as committed |
+| `flickAt` | 1.0 | How fast a release counts as a flick |
 
-It relies on undocumented macOS event fields, which have been worked out publicly by others, so a macOS update can break it. No third-party code or dependencies.
+## Caveats
+
+It reads and posts undocumented macOS gesture events, known from earlier public reverse engineering. A macOS update can break it.
+
+It watches trackpad gestures, not the keyboard, and makes no network calls.
