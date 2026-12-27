@@ -3,7 +3,6 @@
 // When you commit, this app finishes the slide in the time you choose.
 // macOS 26 only. Uses undocumented event fields, so an OS update can break it.
 import AppKit
-import os
 
 // MARK: settings (menu bar sliders, or `defaults write io.github.looseendslab.halfswipe <key> <value>`)
 let prefs = UserDefaults.standard
@@ -95,7 +94,7 @@ func post(_ phase: Int64, _ progress: Double, velocity: Double = 0) {
 // MARK: gesture handling
 final class Engine {
     enum State { case idle, tracking, swallowing, instantArmed }
-    var state = State.idle
+    var state = State.idle { didSet { if state != oldValue { watchCompanions() } } }
     var last = 0.0
     var glide: Timer?
     var finishGlide: (() -> Void)?
@@ -126,8 +125,7 @@ final class Engine {
         DispatchQueue.main.asyncAfter(deadline: .now() + finishMs / 1000 + 1) { [weak self] in
             guard let self = self, self.swipes == swipe,
                   let now = position(at: target.point), now.index == from, now.count == target.count else { return }
-            self.broken = true
-            NSLog("Halfswipe: a swipe did not switch spaces, leaving macOS in charge until reopened")
+            self.broken = true      // leave macOS in charge until reopened
         }
     }
 
@@ -223,17 +221,25 @@ final class Engine {
 }
 
 let engine = Engine()
-let verbose = CommandLine.arguments.contains("--log")
 var tap: CFMachPort?
+// Ordinary trackpad gesture events arrive constantly, so they only come through
+// this app while a swipe is being swallowed.
+var gestureTap: CFMachPort?
+func watchCompanions() {
+    guard let t = gestureTap else { return }
+    CGEvent.tapEnable(tap: t, enable: engine.state == .swallowing || engine.state == .instantArmed)
+}
 var timeouts = 0
 
 let callback: CGEventTapCallBack = { _, type, event, _ in
     let pass = Unmanaged.passUnretained(event)
     if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+        // Turning the companion tap off ourselves also reports here: ignore that.
+        if type == .tapDisabledByUserInput, let t = tap, CGEvent.tapIsEnabled(tap: t) { return pass }
         engine.reset()
         timeouts += 1
         // Off for good if something else disabled it, or it keeps timing out.
-        if type == .tapDisabledByTimeout && timeouts <= 5, let t = tap { CGEvent.tapEnable(tap: t, enable: true) }
+        if type == .tapDisabledByTimeout && timeouts <= 5, let t = tap { CGEvent.tapEnable(tap: t, enable: true); watchCompanions() }
         return pass
     }
     if event.getIntegerValueField(.eventSourceUserData) == ourTag { return pass }
@@ -245,7 +251,6 @@ let callback: CGEventTapCallBack = { _, type, event, _ in
           event.getIntegerValueField(fMotion) == horizontal else { return pass } // Mission Control untouched
     let phase = event.getIntegerValueField(fPhase)
     let p = event.getDoubleValueField(fProgress), v = event.getDoubleValueField(fVelX)
-    if verbose { os_log("phase=%{public}lld progress=%{public}f velocity=%{public}f", phase, p, v) }
     return engine.handle(phase: phase, progress: p, velocity: v, event: event) ? pass : nil
 }
 
@@ -356,11 +361,17 @@ let prompt = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
 if !AXIsProcessTrustedWithOptions([prompt: true] as CFDictionary) {
     print("Turn on Halfswipe under Privacy & Security > Accessibility, then open it again."); exit(1)
 }
-let mask = (CGEventMask(1) << gesture) | (CGEventMask(1) << dockControl) // gestures only, no keys
-tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
-                        eventsOfInterest: mask, callback: callback, userInfo: nil)
-guard let port = tap else { print("Could not watch gestures."); exit(1) }
-CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, port, 0), .commonModes)
+func makeTap(_ type: Int64) -> CFMachPort? {
+    CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+                      eventsOfInterest: CGEventMask(1) << type, callback: callback, userInfo: nil)
+}
+tap = makeTap(dockControl)              // gestures only, no keys
+gestureTap = makeTap(gesture)
+guard let port = tap, let companions = gestureTap else { print("Could not watch gestures."); exit(1) }
+watchCompanions()                       // off until a swipe needs it
+for p in [port, companions] {
+    CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, p, 0), .commonModes)
+}
 let app = NSApplication.shared
 let delegate = App()
 app.delegate = delegate

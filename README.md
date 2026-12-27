@@ -45,4 +45,4 @@ It reads, drops and posts undocumented trackpad gesture events, and uses private
 
 It does not watch the keyboard and makes no network calls.
 
-To log swipe events: `open build/Halfswipe.app --args --log`, then `log stream --predicate 'process == "Halfswipe"'`.
+Halfswipe writes no logs.
